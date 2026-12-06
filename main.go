@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"flag"
-	"fmt"
+	"log"
 	"os"
 	"os/signal"
 	"syscall"
@@ -25,14 +25,26 @@ func main() {
 }
 
 func run(ctx context.Context, cancel context.CancelFunc, httpPort int, dataDir string) int {
-	st, err := store.New(dataDir)
+	// var logger = log.New(os.Stderr, "MESSAGE: ", log.LstdFlags)
+	accessFile, err := os.Create("linko.access.log")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to create store: %v\n", err)
+		log.Printf("failed to create access log: %v", err)
 		return 1
 	}
-	s := newServer(*st, httpPort, cancel)
+	defer accessFile.Close()
+
+	accessLogger := log.New(accessFile, "INFO: ", log.LstdFlags)
+	standardLogger := log.New(os.Stderr, "DEBUG: ", log.LstdFlags)
+
+	st, err := store.New(dataDir, standardLogger)
+	if err != nil {
+		log.Printf("failed to create store: %v", err)
+		return 1
+	}
+	s := newServer(*st, httpPort, cancel, accessLogger)
 	var serverErr error
 	go func() {
+		log.Printf("Linko is running on http://localhost:%d", httpPort)
 		serverErr = s.start()
 	}()
 
@@ -41,12 +53,13 @@ func run(ctx context.Context, cancel context.CancelFunc, httpPort int, dataDir s
 	defer cancel()
 
 	if err := s.shutdown(shutdownCtx); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to shutdown server: %v\n", err)
+		log.Printf("failed to shutdown server: %v", err)
 		return 1
 	}
 	if serverErr != nil {
-		fmt.Fprintf(os.Stderr, "server error: %v\n", serverErr)
+		log.Printf("server error: %v", serverErr)
 		return 1
 	}
+	log.Printf("Linko is shutting down")
 	return 0
 }
