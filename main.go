@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"flag"
 	"log"
@@ -11,6 +12,8 @@ import (
 
 	"boot.dev/linko/internal/store"
 )
+
+type closeFunc func() error
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -33,15 +36,27 @@ func run(ctx context.Context, cancel context.CancelFunc, httpPort int, dataDir s
 	}
 	defer accessFile.Close()
 
-	accessLogger := log.New(accessFile, "INFO: ", log.LstdFlags)
-	standardLogger := log.New(os.Stderr, "DEBUG: ", log.LstdFlags)
+	fileName := os.Getenv("LINKO_LOG_FILE")
+	logger, closeFunc, err := initializeLogger(fileName)
 
-	st, err := store.New(dataDir, standardLogger)
+	defer func() {
+		err := closeFunc()
+		if err != nil {
+			log.Printf("Error executing closing function: %v", err)
+		}
+	}()
+
+	if err != nil {
+		log.Printf("Error creating logger: %v", err)
+		panic(err)
+	}
+
+	st, err := store.New(dataDir, logger)
 	if err != nil {
 		log.Printf("failed to create store: %v", err)
 		return 1
 	}
-	s := newServer(*st, httpPort, cancel, accessLogger)
+	s := newServer(*st, httpPort, cancel, logger)
 	var serverErr error
 	go func() {
 		log.Printf("Linko is running on http://localhost:%d", httpPort)
@@ -62,4 +77,32 @@ func run(ctx context.Context, cancel context.CancelFunc, httpPort int, dataDir s
 	}
 	log.Printf("Linko is shutting down")
 	return 0
+}
+
+func initializeLogger(fileName string) (*log.Logger, closeFunc, error) {
+	if fileName != "" {
+		file, err := os.OpenFile(fileName, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		bufFile := bufio.NewWriterSize(file, 8192)
+		logger := log.New(bufFile, "", log.LstdFlags)
+		return logger, func() error {
+			err := bufFile.Flush()
+			if err != nil {
+				return err
+			}
+
+			err = file.Close()
+			if err != nil {
+				return err
+			}
+
+			return nil
+		}, nil
+	}
+
+	logger := log.New(os.Stderr, "", log.LstdFlags)
+	return logger, nil, nil
 }
