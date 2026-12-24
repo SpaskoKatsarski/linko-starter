@@ -1,19 +1,31 @@
 package main
 
 import (
-	"bufio"
 	"context"
+	"errors"
 	"flag"
-	"log"
+	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
+	"boot.dev/linko/internal/build"
+	"boot.dev/linko/internal/linkoerr"
 	"boot.dev/linko/internal/store"
+	pkgerr "github.com/pkg/errors"
 )
 
-type closeFunc func() error
+type multiError interface {
+	error
+	Unwrap() []error
+}
+
+type StackTracer interface {
+	error
+	StackTrace() pkgerr.StackTrace
+}
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -28,38 +40,46 @@ func main() {
 }
 
 func run(ctx context.Context, cancel context.CancelFunc, httpPort int, dataDir string) int {
-	// var logger = log.New(os.Stderr, "MESSAGE: ", log.LstdFlags)
-	accessFile, err := os.Create("linko.access.log")
+	debugHandler := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+		Level:       slog.LevelDebug,
+		ReplaceAttr: replaceAttr,
+	})
+
+	logFileName := os.Getenv("LINKO_LOG_FILE")
+	logFile, err := os.OpenFile(logFileName, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
 	if err != nil {
-		log.Printf("failed to create access log: %v", err)
-		return 1
-	}
-	defer accessFile.Close()
-
-	fileName := os.Getenv("LINKO_LOG_FILE")
-	logger, closeFunc, err := initializeLogger(fileName)
-
-	defer func() {
-		err := closeFunc()
-		if err != nil {
-			log.Printf("Error executing closing function: %v", err)
-		}
-	}()
-
-	if err != nil {
-		log.Printf("Error creating logger: %v", err)
 		panic(err)
 	}
+	defer logFile.Close()
+	infoHandler := slog.NewJSONHandler(logFile, &slog.HandlerOptions{
+		Level:       slog.LevelInfo,
+		ReplaceAttr: replaceAttr,
+	})
+
+	logger := slog.New(slog.NewMultiHandler(
+		debugHandler,
+		infoHandler,
+	))
+
+	env := os.Getenv("ENV")
+	hostname, _ := os.Hostname()
+
+	logger = logger.With(
+		slog.String("git_sha", build.GitSHA),
+		slog.String("build_time", build.BuildTime),
+		slog.String("env", env),
+		slog.String("hostname", hostname),
+	)
 
 	st, err := store.New(dataDir, logger)
 	if err != nil {
-		log.Printf("failed to create store: %v", err)
+		logger.Error("failed to create store", "error", err)
 		return 1
 	}
 	s := newServer(*st, httpPort, cancel, logger)
 	var serverErr error
 	go func() {
-		log.Printf("Linko is running on http://localhost:%d", httpPort)
+		logger.Debug(fmt.Sprintf("Linko is running on http://localhost:%d", httpPort))
 		serverErr = s.start()
 	}()
 
@@ -68,41 +88,47 @@ func run(ctx context.Context, cancel context.CancelFunc, httpPort int, dataDir s
 	defer cancel()
 
 	if err := s.shutdown(shutdownCtx); err != nil {
-		log.Printf("failed to shutdown server: %v", err)
+		logger.Error("failed to shutdown server", "error", err)
 		return 1
 	}
 	if serverErr != nil {
-		log.Printf("server error: %v", serverErr)
+		logger.Error("server error", "error", serverErr)
 		return 1
 	}
-	log.Printf("Linko is shutting down")
+	logger.Debug("Linko is shutting down")
 	return 0
 }
 
-func initializeLogger(fileName string) (*log.Logger, closeFunc, error) {
-	if fileName != "" {
-		file, err := os.OpenFile(fileName, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
-		if err != nil {
-			return nil, nil, err
+func replaceAttr(groups []string, a slog.Attr) slog.Attr {
+	if a.Key == "error" {
+		err, ok := a.Value.Any().(error)
+		if !ok {
+			return a
 		}
 
-		bufFile := bufio.NewWriterSize(file, 8192)
-		logger := log.New(bufFile, "", log.LstdFlags)
-		return logger, func() error {
-			err := bufFile.Flush()
-			if err != nil {
-				return err
+		if me, ok := err.(multiError); ok {
+			var errGroups []slog.Attr
+			for i, e := range me.Unwrap() {
+				errGroups = append(errGroups, slog.GroupAttrs(fmt.Sprintf("error_%d", i+1), errorAttrs(e)...))
 			}
+			return slog.GroupAttrs("errors", errGroups...)
+		}
 
-			err = file.Close()
-			if err != nil {
-				return err
-			}
-
-			return nil
-		}, nil
+		return slog.GroupAttrs("error", errorAttrs(err)...)
 	}
 
-	logger := log.New(os.Stderr, "", log.LstdFlags)
-	return logger, nil, nil
+	return a
+}
+
+// errorAttrs builds the attributes describing a single error: its message,
+// any linkoerr attributes in its chain, and its stack trace if it has one.
+func errorAttrs(err error) []slog.Attr {
+	attrs := []slog.Attr{slog.String("message", err.Error())}
+	attrs = append(attrs, linkoerr.Attrs(err)...)
+
+	if stackErr, ok := errors.AsType[StackTracer](err); ok {
+		attrs = append(attrs, slog.String("stack_trace", fmt.Sprintf("%+v", stackErr.StackTrace())))
+	}
+
+	return attrs
 }
